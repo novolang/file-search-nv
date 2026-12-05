@@ -26,8 +26,7 @@ host_only   = true
 "docs/security.md" = "Untrusted input: trees, files and patterns, and the bounds on a search"
 
 [dependencies]
-# DEVELOPMENT ONLY: both are named by path until they are in the
-# registry; the lines become `file-walk-nv = "^0.1.0"` and
-# `text-search-nv = "^0.1.0"` before a publish.
-file-walk-nv   = { path = "../file-walk-nv" }
-text-search-nv = { path = "../text-search-nv" }
+# file-walk-nv gives the walk and its ignore rules; text-search-nv gives
+# the matcher and the search of one file.
+file-walk-nv   = "^0.1.0"
+text-search-nv = "^0.1.0"
