@@ -1,0 +1,139 @@
+// filesearch_tests: the search of a walk's files on the caller's thread,
+// one step at a time.
+//
+//   novo test tests/filesearch_tests.nv
+
+use std.test
+use std.fs
+use std.str
+use std.list
+use filewalk
+use textmatch
+use filesearch
+
+// a.txt holds two lines with "needle", sub/b.txt one, c.log is ignored,
+// bin.dat holds a NUL byte after its match, closed.txt cannot be read.
+fn make_tree() -> Str [fs]
+    let top = fs.temp_dir()
+    test.assert(fs.mkdir_all(top + "/.git"))
+    test.assert(fs.write(top + "/.gitignore", "*.log\n"))
+    test.assert(fs.write(top + "/a.txt", "needle one\nhay\nneedle two needle\n"))
+    test.assert(fs.mkdir(top + "/sub"))
+    test.assert(fs.write(top + "/sub/b.txt", "hay\nneedle\n"))
+    test.assert(fs.write(top + "/c.log", "needle\n"))
+    test.assert(fs.write(top + "/empty.txt", ""))
+    top
+
+fn matcher(p: Str) -> textmatch.Matcher
+    match textmatch.compile(textmatch.options([p]))
+        Ok(m)  => m
+        Err(e) =>
+            test.fail(e)
+            textmatch.never()
+
+fn rows(top: Str, hs: [filesearch.FileHit]) -> [Str]
+    var out: [Str] = []
+    for h in hs
+        list.push(out,
+            "${str.slice(h.path, str.len(top) + 1, str.len(h.path))}:${h.line}:${h.column}:${h.text}")
+
+    out
+
+@test
+fn every_match_of_the_walked_files_in_path_order()
+    let top = make_tree()
+    var s = filesearch.start(filewalk.config([top]), matcher("needle"), textmatch.limits())
+    var got: [filesearch.FileHit] = []
+    var steps = 0
+    while not filesearch.done(s)
+        list.append(got, filesearch.step(var s, 1))
+        steps = steps + 1
+
+    test.assert_eq(rows(top, got), ["a.txt:1:1:needle one",
+        "a.txt:3:1:needle two needle",
+        "a.txt:3:12:needle two needle",
+        "sub/b.txt:2:1:needle"])
+    test.assert_eq(filesearch.hit_count(s), 4)
+    test.assert_eq(filesearch.file_count(s), 3)
+    test.assert(steps >= 3)
+    test.assert_eq(filesearch.step(var s, 10), [])
+
+@test
+fn the_limit_of_hits_ends_the_search()
+    let top = make_tree()
+    var s = filesearch.start(filewalk.config([top]), matcher("needle"), textmatch.Limits { max_text: 3, max_hits: 2 })
+    let got = filesearch.step(var s, 100)
+    test.assert_eq(rows(top, got), ["a.txt:1:1:nee", "a.txt:3:1:nee"])
+    test.assert(filesearch.done(s))
+
+@test
+fn a_stopped_search_answers_nothing()
+    let top = make_tree()
+    var s = filesearch.start(filewalk.config([top]), matcher("needle"), textmatch.limits())
+    filesearch.stop(var s)
+    test.assert(filesearch.done(s))
+    test.assert_eq(filesearch.step(var s, 100), [])
+
+@test
+fn failures_are_kept_and_the_search_goes_on()
+    let top = make_tree()
+    test.assert(fs.write(top + "/closed.txt", "needle\n"))
+    test.assert(fs.set_file_mode(top + "/closed.txt", 0))
+    var cfg = filewalk.config([top + "/missing", top])
+    var s = filesearch.start(cfg, matcher("needle"), textmatch.limits())
+    var got: [filesearch.FileHit] = []
+    while not filesearch.done(s)
+        list.append(got, filesearch.step(var s, 2))
+
+    test.assert(fs.set_file_mode(top + "/closed.txt", 0o644))
+    test.assert_eq(list.len(got), 4)
+    let (errs, n) = filesearch.errors(s)
+    test.assert_eq(n, 2)
+    test.assert_eq_str(errs[0], "${top}/missing: No such file or directory (os error 2)")
+    test.assert_eq_str(errs[1], "${top}/closed.txt: No such file or directory (os error 2)")
+
+@test
+fn only_a_hundred_failures_are_kept()
+    let top = fs.temp_dir()
+    var roots: [Str] = []
+    for i in 0..120
+        list.push(roots, top + "/missing" + str.from_int(i))
+
+    var s = filesearch.start(filewalk.config(roots), matcher("x"), textmatch.limits())
+    let _h = filesearch.step(var s, 10)
+    let (errs, n) = filesearch.errors(s)
+    test.assert_eq(n, 120)
+    test.assert_eq(list.len(errs), 100)
+
+// A lister that answers every directory with one file, `f`.
+struct OneFile
+    var n: Int
+
+impl Lister for OneFile
+    fn list(var self, dir: Str, sorted: Bool) -> Result<filewalk.Listing, Str> [fs]
+        self.n = self.n + 1
+        Ok(filewalk.Listing { names: ["a.txt"], kinds: [filewalk.KindFile] })
+
+@test
+fn a_search_with_a_lister_of_its_own()
+    let top = make_tree()
+    var s = filesearch.start_with(filewalk.WalkConfig { ...filewalk.config([top]), parents: false },
+        matcher("needle"),
+        textmatch.limits(),
+        OneFile { n: 0 })
+    let got = filesearch.step(var s, 10)
+    test.assert_eq(list.len(got), 3)
+    test.assert_eq(s.walker.lister.n, 1)
+
+@test
+fn the_hits_of_one_file_as_values()
+    let hay = bytes.from_str("a x\nx\n")
+    match textmatch.compile(textmatch.options(["x"]))
+        Err(e) => test.fail(e)
+        Ok(m0) =>
+            var m = m0
+            let hs = filesearch.file_hits("f.txt", textmatch.hits_in(var m, hay, textmatch.limits()))
+            test.assert_eq(list.len(hs), 2)
+            test.assert_eq_str(hs[1].path, "f.txt")
+            test.assert_eq(hs[1].line, 2)
+            test.assert_eq(hs[0].column, 3)

@@ -1,0 +1,351 @@
+// parsearch: the search of module `filesearch`, run on worker cells, with
+// the hits handed to the main cell as they are found.
+//
+// The walk is `parwalk`'s: each worker lists directories from a shared
+// queue and searches the files it finds.  A worker sends each hit to the
+// main cell over a channel, and the main cell takes what has arrived with
+// `poll`, which never waits.  So an event loop (an editor's) shows the
+// first hits while the search runs, and drops the run with `cancel` when
+// its query changes.
+//
+// The main cell's part:
+//
+//     var run = parsearch.start(cfg, mopts, textmatch.limits(), threads)?
+//     for _i in 0..threads
+//         parsearch.attach(var run, cell.spawn(grep_worker, parsearch.arg(run)))
+//     parsearch.launch(var run)
+//     // once per tick:
+//     for h in parsearch.poll(var run, 500)
+//         show(h)
+//     if parsearch.finished(run)
+//         parsearch.finish(var run)
+//
+// and the worker's, a named top-level function of the caller's:
+//
+//     fn grep_worker(arg: Int) -> Int [io, fs, ipc]
+//         parsearch.serve(arg)
+//
+// A library cannot start cells on a function its caller names, so the
+// caller writes the spawn loop (see `parwalk`).
+//
+// The caller must go on calling `poll` until `finished`, or call
+// `cancel`: a worker waits while the channel of hits is full, and only
+// the main cell empties it.  `cancel` empties it until every worker has
+// ended and joins them, so a cancelled run leaves no cell behind.
+//
+// Hits come in the order workers find them, which is not the order of a
+// path sort.  `Limits.max_hits` bounds the hits of the whole run: the
+// workers share it as a quota, and the run stops when it is spent.
+
+use std.str
+use std.list
+use filewalk
+use parwalk
+use textmatch
+use textfile
+use filesearch
+
+// The hits a channel holds before a worker waits for the main cell.
+const CHANNEL = 1024
+
+// A search on worker cells, as the main cell holds it.
+pub struct SearchRun
+    var walk: parwalk.Run
+    boot: Int
+    results: Int
+    var attached: Int
+    var ended: Int
+    var launched: Bool
+    var joined: Bool
+    var hits: Int
+    var errors: [Str]
+    var failed: Int
+
+// Starts a search of the files `cfg` walks for the patterns of `mo`, on
+// `threads` workers.  A pattern that does not compile answers the
+// engine's reason, and no channel is made.  Nothing is read until
+// `launch`.
+pub fn start(cfg: filewalk.WalkConfig, mo: textmatch.MatchOptions, lim: textmatch.Limits,
+             threads: Int) -> Result<SearchRun, Str> [ipc]
+    match textmatch.compile(mo)
+        Err(e) =>
+            return Err(e)
+        Ok(_)  => ()
+
+    let n = if threads < 1
+        1
+    else
+        threads
+    let walk = parwalk.start(cfg, n, lim.max_hits)
+    let results = cell.chan(CHANNEL)
+    let boot = cell.chan(n)
+    let text = num(parwalk.arg(walk)) + num(results) + encode_options(mo) + num(lim.max_text) + num(lim.max_hits)
+    for _i in 0..n
+        let _b = cell.send_str(boot, str.clone(text))
+
+    Ok(SearchRun { walk: walk,
+        boot: boot,
+        results: results,
+        attached: 0,
+        ended: 0,
+        launched: false,
+        joined: false,
+        hits: 0,
+        errors: [],
+        failed: 0 })
+
+// A run that holds no search: finished, with nothing to poll, and a
+// `cancel` that does nothing.  A caller that keeps one run in a variable
+// starts with this one.
+pub fn idle() -> SearchRun [ipc]
+    SearchRun { walk: parwalk.start(filewalk.config([]), 1, 0),
+        boot: 0,
+        results: cell.chan(1),
+        attached: 0,
+        ended: 0,
+        launched: false,
+        joined: true,
+        hits: 0,
+        errors: [],
+        failed: 0 }
+
+// The argument each worker cell is spawned with.
+pub fn arg(r: SearchRun) -> Int
+    r.boot
+
+// Records a spawned worker.  A handle of 0, a spawn that failed, is left
+// out.
+pub fn attach(var r: SearchRun, h: Int)
+    if h != 0
+        parwalk.attach(var r.walk, h)
+        r.attached = r.attached + 1
+
+// Queues the roots: the workers begin, and the call answers at once.  A
+// run with no worker attached answers an error.
+pub fn launch(var r: SearchRun) -> Result<Unit, Str> [ipc]
+    match parwalk.launch(var r.walk)
+        Ok(_)  =>
+            r.launched = true
+            Ok(())
+        Err(e) => Err(e)
+
+// Whether every worker has ended, so that `poll` will answer nothing
+// more.
+pub fn finished(r: SearchRun) -> Bool
+    r.ended >= r.attached
+
+// The number of hits taken so far.
+pub fn hit_count(r: SearchRun) -> Int
+    r.hits
+
+// The failures taken so far, in rg's words (at most 100), and their number.
+pub fn errors(r: SearchRun) -> ([Str], Int)
+    (r.errors[:], r.failed)
+
+// Takes at most `max` of the hits the workers have sent, without waiting.
+pub fn poll(var r: SearchRun, max: Int) -> [filesearch.FileHit] [ipc]
+    var out: [filesearch.FileHit] = []
+    while list.len(out) < max
+        match cell.try_recv_str(r.results)
+            None    =>
+                break
+            Some(t) =>
+                if let Some(h) = take_item(var r, t)
+                    list.push(out, h)
+
+    out
+
+// Records one item a worker sent; answers it when it is a hit.
+fn take_item(var r: SearchRun, t: Str) -> ?filesearch.FileHit
+    let tag = str.byte_at_or(t, 0, 0)
+    if tag == 'E'
+        r.ended = r.ended + 1
+        return None
+
+    if tag == 'F'
+        r.failed = r.failed + 1
+        if list.len(r.errors) < 100
+            list.push(r.errors, str.slice(t, 1, str.len(t)))
+
+        return None
+
+    var rd = reader(t)
+    rd.at = 1
+    let path = take(var rd)
+    let line = take_int(var rd)
+    let column = take_int(var rd)
+    let text = take(var rd)
+    r.hits = r.hits + 1
+    Some(filesearch.FileHit { path: path, line: line, column: column, text: text })
+
+// Waits for every worker and joins it; answers what the walk did.  Call
+// it after `finished`, when it does not wait, or after `cancel`.
+pub fn finish(var r: SearchRun) -> parwalk.Summary [ipc]
+    // Whatever is still queued is dropped, so that no worker waits to send.
+    while r.ended < r.attached
+        // A channel that answers nothing has no sender left, so each such
+        // answer counts as a worker's end.
+        let _h = take_item(var r, cell.recv_str(r.results) ?? "E")
+
+    r.joined = true
+    parwalk.finish(var r.walk)
+
+// Stops the run: every worker leaves its walk, the hits not yet taken
+// are dropped, and the workers are joined.  Answers when no worker of
+// the run is left.
+pub fn cancel(var r: SearchRun) [ipc]
+    if r.joined
+        return
+
+    parwalk.cancel(r.walk)
+    let _s = finish(var r)
+
+// A worker's search: answers each file's hits over the run's channel.
+struct Grepper
+    var m: textmatch.Matcher
+    lim: textmatch.Limits
+    results: Int
+
+impl Visitor for Grepper
+    fn visit(var self, var c: parwalk.Ctl, e: filewalk.Entry) -> parwalk.Flow [io, fs, ipc]
+        match e.kind
+            filewalk.Failed(why) =>
+                let _f = cell.send_str(self.results, "F" + why)
+                parwalk.Go
+            filewalk.File        =>
+                match textfile.open(e.path)
+                    Ok(src)  =>
+                        let flow = send_hits(var self, var c, e.path, src.hay)
+                        textfile.close(src)
+                        flow
+                    Err(why) =>
+                        let _f = cell.send_str(self.results, "F" + why)
+                        parwalk.Go
+            _                    => parwalk.Go
+
+    fn done(var self, var c: parwalk.Ctl) -> Int [io, fs, ipc]
+        let _e = cell.send_str(self.results, "E")
+        0
+
+// Sends the hits of one file as they are found, each claimed from the
+// run's quota, and stops the walk when the quota is spent or the run was
+// cancelled.  A file is never searched further than the hit at which the
+// run stopped.
+fn send_hits(var g: Grepper, var c: parwalk.Ctl, path: Str, hay: Bytes) -> parwalk.Flow [ipc]
+    var it = textmatch.hits(hay, g.lim)
+    loop
+        if parwalk.is_stopped(var c)
+            return parwalk.Stop
+
+        match textmatch.next_hit(var g.m, var it)
+            None    =>
+                return parwalk.Go
+            Some(h) =>
+                match parwalk.claim(var c)
+                    parwalk.Refused =>
+                        return parwalk.Stop
+                    parwalk.Last    =>
+                        let _l = cell.send_str(g.results, encode_hit(path, h))
+                        return parwalk.Stop
+                    parwalk.Granted =>
+                        let _g = cell.send_str(g.results, encode_hit(path, h))
+
+// A worker cell's loop: reads the run's settings, compiles the patterns
+// and searches what its part of the walk finds.  Directories are listed
+// with `filewalk.PlainLister`.
+pub fn serve(arg: Int) -> Int [io, fs, ipc]
+    var l = filewalk.plain()
+    serve_with(arg, var l)
+
+// `serve`, listing directories with `l`.
+pub fn serve_with<L: Lister>(arg: Int, var l: L) -> Int [io, fs, ipc]
+    let boot = cell.recv_str(arg) ?? ""
+    var rd = reader(boot)
+    let walk_arg = take_int(var rd)
+    let results = take_int(var rd)
+    let mo = decode_options(var rd)
+    let max_text = take_int(var rd)
+    let max_hits = take_int(var rd)
+
+    // A pattern that matches nothing stands in for the error.
+    // cov: skip — the main cell compiled the same options in `start` and refused the run if they failed, so a worker never meets the error
+    let m = match textmatch.compile(mo)
+        Ok(x)  => x
+        Err(_) => textmatch.never()
+
+    var g = Grepper { m: m,
+        lim: textmatch.Limits { max_text: max_text, max_hits: max_hits },
+        results: results }
+    parwalk.serve_with(walk_arg, var g, var l)
+
+// The encoding of what crosses a cell: each field is its length in
+// decimal, a colon, and its bytes.
+
+fn field(s: Str) -> Str
+    "${str.len(s)}:${s}"
+
+fn num(n: Int) -> Str
+    field(str.from_int(n))
+
+fn encode_hit(path: Str, h: textmatch.LineHit) -> Str
+    "H" + field(path) + num(h.line) + num(h.column) + field(h.text)
+
+fn case_code(c: textmatch.Case) -> Int
+    match c
+        textmatch.Sensitive   => 0
+        textmatch.Insensitive => 1
+        textmatch.Smart       => 2
+
+fn case_of(n: Int) -> textmatch.Case
+    match n
+        1 => textmatch.Insensitive
+        2 => textmatch.Smart
+        _ => textmatch.Sensitive
+
+fn flag(b: Bool) -> Str
+    num((if b then 1 else 0))
+
+fn encode_options(mo: textmatch.MatchOptions) -> Str
+    var out = num(list.len(mo.patterns))
+    for p in mo.patterns
+        out = out + field(p)
+
+    out + flag(mo.fixed) + num(case_code(mo.case)) + flag(mo.word) + flag(mo.invert)
+
+fn decode_options(var r: Reader) -> textmatch.MatchOptions
+    let n = take_int(var r)
+    var ps: [Str] = []
+    for _i in 0..n
+        list.push(ps, take(var r))
+
+    let fixed = take_int(var r) == 1
+    let case = case_of(take_int(var r))
+    let word = take_int(var r) == 1
+    let invert = take_int(var r) == 1
+    textmatch.MatchOptions { patterns: ps, fixed: fixed, case: case, word: word, invert: invert }
+
+// A position in an encoded text.
+struct Reader
+    s: Str
+    var at: Int
+
+fn reader(s: Str) -> Reader
+    Reader { s: s, at: 0 }
+
+// The next field.
+fn take(var r: Reader) -> Str
+    var n = 0
+    loop
+        let b = str.byte_at_or(r.s, r.at, ':')
+        r.at = r.at + 1
+        if b == ':'
+            break
+
+        n = n * 10 + (b - '0')
+
+    let v = str.slice(r.s, r.at, r.at + n)
+    r.at = r.at + n
+    v
+
+fn take_int(var r: Reader) -> Int
+    str.to_int(take(var r)) ?? 0

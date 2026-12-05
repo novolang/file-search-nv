@@ -1,0 +1,134 @@
+// filesearch: the files of a directory walk searched with a compiled
+// pattern, one step at a time, on the caller's thread.
+//
+// A `FileSearch` holds a walk (`filewalk.Walker`) and a matcher
+// (`textmatch.Matcher`).  Each `step` searches at most the number of
+// files it is given and answers the hits found in them, so an event loop
+// calls it once per tick and handles its keys in between; a caller that
+// is not in a hurry calls it until `done`.  A search ends at the end of
+// the walk, at `Limits.max_hits` hits, or when the caller stops calling.
+//
+//     var s = filesearch.start(filewalk.config([""]), m, textmatch.limits())
+//     while not filesearch.done(s)
+//         for h in filesearch.step(var s, 64)
+//             println("${h.path}:${h.line}:${h.column}:${h.text}")
+//
+// What is searched: every entry of the walk whose kind is a file.  A
+// file that holds a NUL byte is searched up to the piece that holds it,
+// as ripgrep does (`textfile.search_bytes`).  A path the walk could not
+// read, and a file that went away before it was read, are kept in
+// `errors` as rg would print them; the search goes on.
+
+use std.list
+use filewalk
+use textmatch
+use textfile
+
+// One match in one file.
+pub struct FileHit
+    // The path as the walk answers it: the root as the caller wrote it,
+    // joined with the names below it.
+    path: Str
+    // The number of the line, counted from 1.
+    line: Int
+    // The byte offset of the match in the line, counted from 1.
+    column: Int
+    // The text of the line, cut at `Limits.max_text` bytes.
+    text: Str
+
+// The most error texts a search keeps; later ones are counted only.
+const MAX_ERRORS = 100
+
+// A search in progress, walking with `L`.
+pub struct FileSearch<L>
+    var walker: filewalk.Walker<L>
+    var m: textmatch.Matcher
+    lim: textmatch.Limits
+    // The hits answered so far.
+    var hits: Int
+    // The files searched so far.
+    var files: Int
+    // The failures, in rg's words, at most MAX_ERRORS of them, and how
+    // many there were.
+    var errors: [Str]
+    var failed: Int
+    var over: Bool
+
+// A search of the files `cfg` walks, listing directories with
+// `filewalk.PlainLister`.
+pub fn start(cfg: filewalk.WalkConfig, m: textmatch.Matcher,
+             lim: textmatch.Limits) -> FileSearch<filewalk.PlainLister>
+    start_with(cfg, m, lim, filewalk.plain())
+
+// A search of the files `cfg` walks, listing directories with `l`.
+pub fn start_with<L: Lister>(cfg: filewalk.WalkConfig, m: textmatch.Matcher, lim: textmatch.Limits,
+                             l: L) -> FileSearch<L>
+    FileSearch { walker: filewalk.walker_with(cfg, l),
+        m: m,
+        lim: lim,
+        hits: 0,
+        files: 0,
+        errors: [],
+        failed: 0,
+        over: false }
+
+// Whether the search is over: the walk ended, the limit of hits was
+// reached, or `stop` was called.
+pub fn done<L: Lister>(s: FileSearch<L>) -> Bool
+    s.over
+
+// Ends the search; `step` answers nothing after it.
+pub fn stop<L: Lister>(var s: FileSearch<L>)
+    s.over = true
+
+// The number of hits answered so far.
+pub fn hit_count<L: Lister>(s: FileSearch<L>) -> Int
+    s.hits
+
+// The number of files searched so far.
+pub fn file_count<L: Lister>(s: FileSearch<L>) -> Int
+    s.files
+
+// The failures met so far, in rg's words (at most 100), and their number.
+pub fn errors<L: Lister>(s: FileSearch<L>) -> ([Str], Int)
+    (s.errors[:], s.failed)
+
+fn note<L: Lister>(var s: FileSearch<L>, why: Str)
+    s.failed = s.failed + 1
+    if list.len(s.errors) < MAX_ERRORS
+        list.push(s.errors, why)
+
+// The hits of one file, as `FileHit` values.
+pub fn file_hits(path: Str, hs: [textmatch.LineHit]) -> [FileHit]
+    var out: [FileHit] = []
+    for h in hs
+        list.push(out, FileHit { path: path, line: h.line, column: h.column, text: h.text })
+
+    out
+
+// Searches the next files of the walk, at most `max_files` of them, and
+// answers their hits in the order of the walk.
+pub fn step<L: Lister>(var s: FileSearch<L>, max_files: Int) -> [FileHit] [fs]
+    var out: [FileHit] = []
+    var n = 0
+    while n < max_files and not s.over
+        match filewalk.next(var s.walker)
+            None    =>
+                s.over = true
+            Some(e) =>
+                match e.kind
+                    filewalk.Failed(why) => note(var s, why)
+                    filewalk.File        =>
+                        n = n + 1
+                        s.files = s.files + 1
+                        let lim = textmatch.Limits { ...s.lim, max_hits: s.lim.max_hits - s.hits }
+                        match textfile.search_file(var s.m, e.path, lim)
+                            Ok(r)    =>
+                                s.hits = s.hits + list.len(r.hits)
+                                list.append(out, file_hits(e.path, r.hits))
+                                if s.hits >= s.lim.max_hits
+                                    s.over = true
+                            Err(why) => note(var s, why)
+                    _                    => ()
+
+    out

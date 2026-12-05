@@ -1,0 +1,33 @@
+[package]
+name        = "file-search-nv"
+version     = "0.1.0"
+description = "Searches the files of a directory walk for literals or regular expressions, as ripgrep does, and answers each match as a value (path, line, column, text): one step at a time on the caller's thread for an event loop, or on worker cells whose results the caller takes without waiting, with a run that can be cancelled when the query changes."
+license     = "Apache-2.0"
+
+# `experimental`: the first consumer is the editor novim.
+stability   = "experimental"
+
+# `host`: the search walks directories, reads files and starts work on
+# worker cells.
+layer       = "host"
+
+category    = "tooling"
+tags        = ["search", "grep", "ripgrep", "files", "walk", "live-grep", "editor", "parallel"]
+repository  = "https://github.com/novolang/file-search-nv"
+maintainers = ["novo-lang"]
+novo        = ">= 0.26.13"
+
+# Code for a host and never for a device: the package allocates lists
+# and strings on every call.
+host_only   = true
+
+[docs.pages]
+"README.md" = "Searching the files of a directory tree, step by step or on worker cells"
+"docs/security.md" = "Untrusted input: trees, files and patterns, and the bounds on a search"
+
+[dependencies]
+# DEVELOPMENT ONLY: both are named by path until they are in the
+# registry; the lines become `file-walk-nv = "^0.1.0"` and
+# `text-search-nv = "^0.1.0"` before a publish.
+file-walk-nv   = { path = "../file-walk-nv" }
+text-search-nv = { path = "../text-search-nv" }
