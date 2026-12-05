@@ -55,7 +55,7 @@ fn a_tree_of_matches_is_bounded_on_one_thread_and_on_cells()
     while not parsearch.finished(r)
         m = m + list.len(parsearch.poll(var r, 100))
 
-    let _f = parsearch.finish(var r)
+    parsearch.finish(var r)
     test.assert_eq(m, 1000)
 
 @test

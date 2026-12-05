@@ -3,9 +3,9 @@
 [file-walk-nv]
 source = "registry"
 url = "https://registry.novo-lang.org"
-req = "^0.1.0"
-version = "0.1.0"
-hash = "c9bc1a66abc6dc96c72a20105be87136e9d34f634cfe3f3672f4ad0f13febfa6"
+req = "^0.1.1"
+version = "0.1.1"
+hash = "9665be0eab3a0a32b236bdf4ed199c9b0c6174c0036c3f2e6831125371c5df04"
 
 [gitignore-nv]
 source = "registry"

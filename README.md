@@ -76,7 +76,7 @@ fn main() [io, fs, ipc]
                         for h in parsearch.poll(var run, 500)
                             println("${h.path}:${h.line}:${h.column}:${h.text}")
 
-                    let _s = parsearch.finish(var run)
+                    parsearch.finish(var run)
 ```
 
 A library cannot start cells on a function its caller names, so the
@@ -87,9 +87,52 @@ it once per tick.  The caller goes on polling until `finished`, or calls
 main cell empties it.  `cancel` stops every worker, drops the hits not
 yet taken and joins the workers, and answers when none is left.  The
 hits come in the order the workers find them.  `lim.max_hits` bounds the
-hits of the whole run: the workers share it as a quota.  `parsearch.idle()`
-answers a run that holds no search, for a caller that keeps its current
-run in a variable from the start.
+hits of the whole run: the workers share it as a quota.
+
+### Search again on every change of a query
+
+A process that runs many searches keeps one run and restarts it.
+`parsearch.idle()` answers a run that holds no search.
+`parsearch.restart(var run, cfg, mopts, lim, threads)` cancels the search
+the run holds, joins its workers and aims the run at the new search on
+the same channels; then attach the workers and launch, as after `start`.
+`parsearch.close(var run)` gives the channels of a kept run back when the
+run is no longer needed; a run made by `start` gives them back when
+`finish` or `cancel` ends it.
+Each search of a run has a number of its own that every item from a
+worker carries, so `poll` never answers a hit of an earlier search.
+
+```novo
+use filewalk
+use textmatch
+use parsearch
+
+fn grep_worker(arg: Int) -> Int [io, fs, ipc]
+    parsearch.serve(arg)
+
+fn main() [io, fs, ipc]
+    var run = parsearch.idle()
+    for query in ["fn ", "fn main"]
+        match parsearch.restart(var run, filewalk.config(["."]), textmatch.options([query]), textmatch.limits(), 4)
+            Ok(_)  =>
+                for _i in 0..4
+                    parsearch.attach(var run, cell.spawn(grep_worker, parsearch.arg(run)))
+
+                let _ = parsearch.launch(var run)
+                var n = 0
+                while not parsearch.finished(run)
+                    n = n + list.len(parsearch.poll(var run, 500))
+
+                parsearch.finish(var run)
+                println("${query}: ${n} hits")
+            Err(e) => eprintln(e)
+
+    parsearch.close(var run)
+```
+
+`restart` answers the engine's reason for a pattern that does not
+compile, and leaves the run as it was; it answers an error, as `start`
+does, when the run cannot have its channels.
 
 ## Limits
 
@@ -108,8 +151,10 @@ from a tree and the bound on each.
 
 ```bash
 novo test tests/filesearch_tests.nv     # the search on one thread
-novo test --no-leak-check tests/parsearch_tests.nv# the search on worker cells, cancelled
-novo test --no-leak-check tests/hostile_tests.nv# trees written to make a search large
+novo test --no-leak-check tests/parsearch_tests.nv  # the search on worker cells, cancelled
+novo test --no-leak-check tests/restart_tests.nv    # one kept run, 5,000 searches
+novo test --no-leak-check tests/refusal_tests.nv    # a run started while the process holds every channel it can make
+novo test --no-leak-check tests/hostile_tests.nv    # trees written to make a search large
 bash tests/coverage.sh                  # line coverage over src/
 ```
 

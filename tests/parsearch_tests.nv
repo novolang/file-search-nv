@@ -59,7 +59,7 @@ fn drain(var r: parsearch.SearchRun, top: Str) -> [Str] [ipc]
         for h in parsearch.poll(var r, 50)
             list.push(rows, "${str.slice(h.path, str.len(top) + 1, str.len(h.path))}:${h.line}:${h.column}")
 
-    let _s = parsearch.finish(var r)
+    parsearch.finish(var r)
     list.sort(rows)
 
 fn sequential(cfg: filewalk.WalkConfig, p: Str, top: Str) -> [Str] [fs]
@@ -147,24 +147,41 @@ fn the_quota_bounds_the_hits_of_the_whole_run()
     var z = begin(filewalk.config([top]), "needle", textmatch.Limits { ...lim, max_hits: 0 }, 2)
     test.assert_eq(list.len(drain(var z, top)), 0)
 
-// The descriptors the process holds, and its threads.
+// The descriptors the process holds other than pipes.  The runtime keeps
+// a pipe for each worker slot it has used, and how many slots a process
+// uses depends on how its cells were scheduled.
 fn descriptors() -> Int [fs]
-    list.len(fs.read_dir("/proc/self/fd"))
+    var n = 0
+    for name in fs.read_dir("/proc/self/fd")
+        let target = fs.read_link("/proc/self/fd/" + name) ?? ""
+        if not str.starts_with(target, "pipe:")
+            n = n + 1
 
-fn threads() -> Int [fs]
+    n
+
+fn thread_count() -> Int [fs]
     for line in str.split(fs.read("/proc/self/status") ?? "", "\n")
         if str.starts_with(line, "Threads:")
             return str.to_int(str.trim(str.slice(line, 8, str.len(line)))) ?? -1
 
     -1
 
+// The threads of the process once a joined worker's thread has left,
+// which can take a moment after the join: waits at most a second.
+fn threads() -> Int [fs, time]
+    let t0 = time.now_ms()
+    var n = thread_count()
+    while n > 1 and time.now_ms() - t0 < 1000
+        n = thread_count()
+
+    n
+
 @test
 fn a_cancelled_run_ends_within_a_bound_and_leaves_nothing_behind()
     let top = make_tree(40, 50)
 
-    // The runtime keeps a pipe for each worker slot it has used, so the
-    // counts are taken after the first run, and must not change in the
-    // 99 runs after it.
+    // The counts are taken after the first run, and must not change in
+    // the 99 runs after it.
     var fds = 0
     var ths = 0
     var worst = 0

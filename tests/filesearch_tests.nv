@@ -100,7 +100,7 @@ fn only_a_hundred_failures_are_kept()
         list.push(roots, top + "/missing" + str.from_int(i))
 
     var s = filesearch.start(filewalk.config(roots), matcher("x"), textmatch.limits())
-    let _h = filesearch.step(var s, 10)
+    filesearch.step(var s, 10)
     let (errs, n) = filesearch.errors(s)
     test.assert_eq(n, 120)
     test.assert_eq(list.len(errs), 100)

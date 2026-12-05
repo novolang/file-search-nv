@@ -1,0 +1,92 @@
+// refusal_tests: a run started while the process holds every channel it
+// can make.  `start` and `restart` answer the error at once, nothing
+// waits for a worker, and a run made before goes on searching.  The test
+// holds the channels itself: `cell.chan` answers 0 when it cannot make
+// one.
+//
+//   novo test --no-leak-check tests/refusal_tests.nv
+
+use std.test
+use std.fs
+use std.list
+use std.time
+use filewalk
+use textmatch
+use parsearch
+
+fn grep_worker(arg: Int) -> Int [io, fs, ipc]
+    parsearch.serve(arg)
+
+// Polls until every worker has ended and answers the number of hits.
+fn drain(var r: parsearch.SearchRun) -> Int [ipc]
+    var n = 0
+    while not parsearch.finished(r)
+        n = n + list.len(parsearch.poll(var r, 100))
+
+    parsearch.finish(var r)
+    n
+
+// Spawns 2 workers for `r` and launches it.
+fn go(var r: parsearch.SearchRun) [io, fs, ipc]
+    for _i in 0..2
+        parsearch.attach(var r, cell.spawn(grep_worker, parsearch.arg(r)))
+
+    match parsearch.launch(var r)
+        Ok(_)  => ()
+        Err(e) => test.fail(e)
+
+// Makes channels and keeps them open until `cell.chan` answers 0, at
+// most `cap` of them; answers the channels made.
+fn hold_every_channel(cap: Int) -> [Int] [ipc]
+    var held: [Int] = []
+    while list.len(held) < cap
+        let h = cell.chan(1)
+        if h == 0
+            break
+
+        list.push(held, h)
+
+    held
+
+// Whether `e` is the error of a run that could not have its channels:
+// the search's own, or the walk's under it.
+fn no_channel(e: Str) -> Bool
+    e == "no channel for the search could be made" or e == "no channel for the walk could be made"
+
+@test
+fn a_run_started_while_the_process_holds_every_channel_is_refused() [time]
+    let top = fs.temp_dir()
+    test.assert(fs.write(top + "/a.txt", "needle\n"))
+    let cfg = filewalk.config([top])
+    let mo = textmatch.options(["needle"])
+    var kept = parsearch.idle()
+    match parsearch.restart(var kept, cfg, mo, textmatch.limits(), 2)
+        Ok(_)  => go(var kept)
+        Err(e) => test.fail(e)
+
+    test.assert_eq(drain(var kept), 1)
+    let held = hold_every_channel(100000)
+    test.assert(list.len(held) > 0)
+    test.assert_eq(cell.chan(1), 0)
+
+    let t0 = time.now_ms()
+    match parsearch.start(cfg, mo, textmatch.limits(), 2)
+        Ok(_)  => test.fail("a run without channels started")
+        Err(e) => test.assert(no_channel(e))
+
+    var late = parsearch.idle()
+    match parsearch.restart(var late, cfg, mo, textmatch.limits(), 2)
+        Ok(_)  => test.fail("a run without channels restarted")
+        Err(e) => test.assert(no_channel(e))
+
+    parsearch.cancel(var late)
+    test.assert(parsearch.finished(late))
+    test.assert(time.now_ms() - t0 < 1000)
+
+    // The run made before holds its channels and goes on searching.
+    for _i in 0..10
+        match parsearch.restart(var kept, cfg, mo, textmatch.limits(), 2)
+            Ok(_)  => go(var kept)
+            Err(e) => test.fail(e)
+
+        test.assert_eq(drain(var kept), 1)

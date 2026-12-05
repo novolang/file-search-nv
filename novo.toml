@@ -1,6 +1,6 @@
 [package]
 name        = "file-search-nv"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "Searches the files of a directory walk for literals or regular expressions, as ripgrep does, and answers each match as a value (path, line, column, text): one step at a time on the caller's thread for an event loop, or on worker cells whose results the caller takes without waiting, with a run that can be cancelled when the query changes."
 license     = "Apache-2.0"
 
@@ -28,5 +28,5 @@ host_only   = true
 [dependencies]
 # file-walk-nv gives the walk and its ignore rules; text-search-nv gives
 # the matcher and the search of one file.
-file-walk-nv   = "^0.1.0"
+file-walk-nv   = "^0.1.1"
 text-search-nv = "^0.1.0"
